@@ -441,6 +441,20 @@ def test_job_label_accepts_ascii_city_suffix():
     assert finding_jobs._match_job_label([option], "Backend Engineer") is option
 
 
+@pytest.fixture
+def dropdown_clock(monkeypatch):
+    """推进事件循环的时钟，让真实的 asyncio.timeout 到期，无需等待几秒。"""
+    sleep = asyncio.sleep
+
+    async def advance(delay):
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        monkeypatch.setattr(loop, "time", lambda: now + delay)
+        await sleep(0)
+
+    monkeypatch.setattr(finding_jobs.asyncio, "sleep", advance)
+
+
 @pytest.mark.parametrize(
     "label, chip_text, option_text, expected",
     [
@@ -450,17 +464,22 @@ def test_job_label_accepts_ascii_city_suffix():
         ("后端开发", "后端开发（成都）", "后端 开发（成都）", "option"),
         ("后端开发", "后端开发（成都）", "前端开发", "chip"),
         ("后端开发", "后端开发（成都）", None, "chip"),
+        ("后端开发", "后端开发（成都）", "加载中，请稍候", None),
         ("Java", "JavaScript（成都）", "Java开发", None),
     ],
 )
 def test_job_label_checks_both_controls_before_using_short_name(
-    monkeypatch, caplog, label, chip_text, option_text, expected
+    monkeypatch, dropdown_clock, caplog, label, chip_text, option_text, expected
 ):
     chip = SimpleNamespace(text_all=chip_text, click=AsyncMock())
     trigger = SimpleNamespace(click=AsyncMock())
     option = SimpleNamespace(text_all=option_text, click=AsyncMock())
-    results = [[chip], [trigger], [option]] if option_text else [[chip], []]
-    monkeypatch.setattr(finding_jobs, "_xpath_safe", AsyncMock(side_effect=results))
+    results = iter([[chip], [trigger] if option_text else []])
+
+    async def lookup(xpath, timeout):
+        return next(results, [option])
+
+    monkeypatch.setattr(finding_jobs, "_xpath_safe", lookup)
 
     asyncio.run(finding_jobs.select_dropdown_option(label))
 
@@ -475,3 +494,52 @@ def test_blank_job_label_skips_both_controls(monkeypatch):
     monkeypatch.setattr(finding_jobs, "_xpath_safe", lookup)
     asyncio.run(finding_jobs.select_dropdown_option("  "))
     lookup.assert_not_awaited()
+
+
+def test_dropdown_waits_for_exact_label_after_placeholder(monkeypatch, dropdown_clock):
+    trigger = SimpleNamespace(click=AsyncMock())
+    loading = SimpleNamespace(text_all="加载中", click=AsyncMock())
+    target = SimpleNamespace(text_all="后端开发（上海）", click=AsyncMock())
+    lookup = AsyncMock(side_effect=[[], [trigger], [loading], [target]])
+    monkeypatch.setattr(finding_jobs, "_xpath_safe", lookup)
+
+    asyncio.run(finding_jobs.select_dropdown_option("后端开发（上海）"))
+
+    trigger.click.assert_awaited_once()
+    loading.click.assert_not_awaited()
+    target.click.assert_awaited_once()
+
+
+def test_dropdown_late_city_makes_chip_short_name_ambiguous(monkeypatch, dropdown_clock, caplog):
+    chip = SimpleNamespace(text_all="后端开发（成都）", click=AsyncMock())
+    trigger = SimpleNamespace(click=AsyncMock())
+    first = SimpleNamespace(text_all="前端开发（成都）", click=AsyncMock())
+    late = SimpleNamespace(text_all="后端开发（上海）", click=AsyncMock())
+    snapshots = iter([[chip], [trigger], [first]])
+
+    async def lookup(xpath, timeout):
+        return next(snapshots, [first, late])
+
+    monkeypatch.setattr(finding_jobs, "_xpath_safe", lookup)
+    asyncio.run(finding_jobs.select_dropdown_option("后端开发"))
+
+    trigger.click.assert_awaited_once()
+    chip.click.assert_not_awaited()
+    first.click.assert_not_awaited()
+    late.click.assert_not_awaited()
+    assert "沿用当前推荐 feed" in caplog.text
+
+
+def test_dropdown_unstable_options_cannot_confirm_short_name(monkeypatch, dropdown_clock):
+    chip = SimpleNamespace(text_all="后端开发（成都）")
+    snapshots = iter([[SimpleNamespace(text_all="前端开发")]] * 3)
+    calls = 0
+
+    async def lookup(xpath, timeout):
+        nonlocal calls
+        calls += 1
+        return next(snapshots, [SimpleNamespace(text_all=f"其他岗位{calls}")])
+
+    monkeypatch.setattr(finding_jobs, "_xpath_safe", lookup)
+    assert asyncio.run(finding_jobs._wait_for_dropdown_match([chip], "后端开发")) is None
+    assert calls > 3

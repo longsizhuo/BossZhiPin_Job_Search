@@ -504,6 +504,38 @@ def _match_job_label(
     return next(iter(short_matches.values())) if len(short_matches) == 1 else None
 
 
+async def _wait_for_dropdown_match(
+    chips: list[uc.Element], label: str
+) -> uc.Element | None:
+    """下拉项可能分批出现。完整匹配立即返回，简称等到窗口结束再判断。"""
+    xpath = (
+        "//ul[contains(concat(' ', normalize-space(@class), ' '), ' dropdown-expect-list ')]//li"
+    )
+    previous: tuple[str, ...] = ()
+    stable_options = []
+    try:
+        async with asyncio.timeout(3):
+            while True:
+                options = await _xpath_safe(xpath, timeout=0)
+                exact = _match_job_label(options, label, allow_short=False)
+                if exact is not None:
+                    return exact
+
+                # 至少连续两次读到相同的非空列表，才用最新元素判断跨城市歧义。
+                texts = tuple(
+                    "".join(item.text_all.split()) if item is not None else ""
+                    for item in options
+                )
+                ready = all(text and not text.startswith("加载中") for text in texts)
+                stable_options = options if ready and texts == previous else []
+                previous = texts
+                await asyncio.sleep(0.3)
+    except TimeoutError:
+        if stable_options:
+            return _match_job_label(stable_options + chips, label)
+        return None
+
+
 async def select_dropdown_option(label: str) -> None:
     """空 label 表示用 BOSS 默认推荐 feed，不主动选 tag。"""
     if not label or not label.strip():
@@ -525,19 +557,14 @@ async def select_dropdown_option(label: str) -> None:
     trigger = await _xpath_safe(
         "//*[@id='wrap']/div[2]/div[1]/div/div[1]/div", timeout=3
     )
-    options = []
     if trigger:
         log.info("    → 点开下拉")
         await trigger[0].click()
-        options = await _xpath_safe(
-            "//ul[contains(concat(' ', normalize-space(@class), ' '), ' dropdown-expect-list ')]//li",
-            timeout=3,
-        )
+        option = await _wait_for_dropdown_match(chips, label)
     else:
         log.info("    没找到下拉触发器")
+        option = _match_job_label(chips, label)
 
-    # 下拉完整匹配优先于推荐区简称。两处合起来也只能有一个对应城市。
-    option = _match_job_label(options + chips, label)
     if option is not None:
         log.info("    → 命中求职标签 %r，点击", option.text_all)
         await option.click()
