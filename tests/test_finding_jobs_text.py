@@ -1,10 +1,11 @@
-"""finding_jobs 的纯文本处理（不碰浏览器的部分）。
+"""finding_jobs 的文本处理和求职标签选择（只用模拟页面）。
 
 ``_strip_jd_noise`` 剥掉 JD 开头的页面 UI 噪声行（举报 / 微信扫码分享 / 职位描述…），
 这些是 ``.job-detail-body`` 的 innerText 带进来的页面 chrome，不是 JD 正文。
 """
 
 import asyncio
+import json
 import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -394,71 +395,72 @@ def test_return_to_job_list_retries_until_cards_are_visible(monkeypatch):
 
 
 def test_job_label_prefers_exact_chip_over_earlier_substring():
-    broad = SimpleNamespace(text_all="算法岗（广州）")
-    exact = SimpleNamespace(text_all="算法岗")
-    assert finding_jobs._match_job_label([broad, exact], "算法岗") is exact
+    assert finding_jobs._match_job_label(["算法岗（广州）", "算法岗"], "算法岗") == 1
 
 
 def test_job_label_matches_split_text_and_only_unambiguous_short_names():
-    first = SimpleNamespace(text_all="后端 开发 （成都）")
-    second = SimpleNamespace(text_all="后端开发（上海）")
+    first, second = "后端 开发 （成都）", "后端开发（上海）"
     match = finding_jobs._match_job_label
-    assert match([first, second], "后端开发（成都）") is first
-    assert match([first], "后端开发") is first
+    assert match([first, second], "后端开发（成都）") == 0
+    assert match([first], "后端开发") == 0
     assert match([first, second], "后端开发") is None
     assert match([first], "   ") is None
 
 
-def test_dropdown_uses_only_expectation_entries_and_keeps_label_out_of_xpath(monkeypatch):
-    trigger = SimpleNamespace(click=AsyncMock())
-    target = SimpleNamespace(text_all="Dev's Team", click=AsyncMock())
-    other = SimpleNamespace(text_all="Dev's Team", click=AsyncMock())
-
-    async def lookup(xpath, timeout):
-        assert "Dev's Team" not in xpath
-        if "wrap" in xpath:
-            return [trigger]
-        if "recommend-job-btn" in xpath:
-            return []
-        if "dropdown-expect-list" in xpath and "//li" in xpath:
-            return [target]
-        return [other]
-
-    monkeypatch.setattr(finding_jobs, "_xpath_safe", lookup)
-    asyncio.run(finding_jobs.select_dropdown_option("Dev's Team"))
-    trigger.click.assert_awaited_once()
-    target.click.assert_awaited_once()
-    other.click.assert_not_awaited()
-
-
 @pytest.mark.parametrize("text", ["JavaScript（成都）", "高级Java（成都）", "Java开发", "Java（）"])
 def test_job_label_rejects_substrings_and_empty_city(text):
-    assert finding_jobs._match_job_label([SimpleNamespace(text_all=text)], "Java") is None
+    assert finding_jobs._match_job_label([text], "Java") is None
 
 
 def test_job_label_accepts_ascii_city_suffix():
-    option = SimpleNamespace(text_all="Backend Engineer (Shanghai)")
-    assert finding_jobs._match_job_label([option], "Backend Engineer") is option
+    assert finding_jobs._match_job_label(["Backend Engineer (Shanghai)"], "Backend Engineer") == 0
 
 
 @pytest.fixture
 def dropdown_clock(monkeypatch):
-    """推进事件循环的时钟，让真实的 asyncio.timeout 到期，无需等待几秒。"""
-    sleep = asyncio.sleep
+    """只推进选标签的轮询时钟，不影响浏览器或单次查询的真实超时。"""
+    now = 0.0
 
     async def advance(delay):
-        loop = asyncio.get_running_loop()
-        now = loop.time()
-        monkeypatch.setattr(loop, "time", lambda: now + delay)
-        await sleep(0)
+        nonlocal now
+        now += delay
 
-    monkeypatch.setattr(finding_jobs.asyncio, "sleep", advance)
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(
+        finding_jobs, "asyncio",
+        SimpleNamespace(
+            get_running_loop=lambda: clock, sleep=advance, wait_for=asyncio.wait_for,
+            TimeoutError=asyncio.TimeoutError,
+        ),
+    )
+    return clock
+
+
+def _snapshot(options=(), chips=(), trigger="jobs"):
+    return dict(
+        trigger=trigger, expanded=False, listId=trigger, options=list(options), chips=list(chips)
+    )
+
+
+def _select_from_snapshots(monkeypatch, snapshot, label="后端开发"):
+    clicks = []
+
+    async def dom(expected=None, action=None):
+        if expected is None:
+            return snapshot()
+        clicks.append(action)
+        return {"clicked": True}
+
+    monkeypatch.setattr(finding_jobs, "_job_label_dom", dom)
+    asyncio.run(finding_jobs.select_dropdown_option(label))
+    return clicks
 
 
 @pytest.mark.parametrize(
     "label, chip_text, option_text, expected",
     [
         ("Java", "JavaScript（成都）", "Java", "option"),
+        ("Dev's Team", "其他", "Dev's Team", "option"),
         ("后端开发", "后端开发（成都）", "后端开发", "option"),
         ("后端开发", "后端开发（成都）", "后端开发（上海）", None),
         ("后端开发", "后端开发（成都）", "后端 开发（成都）", "option"),
@@ -471,87 +473,145 @@ def dropdown_clock(monkeypatch):
 def test_job_label_checks_both_controls_before_using_short_name(
     monkeypatch, dropdown_clock, caplog, label, chip_text, option_text, expected
 ):
-    chip = SimpleNamespace(text_all=chip_text, click=AsyncMock())
-    trigger = SimpleNamespace(click=AsyncMock())
-    option = SimpleNamespace(text_all=option_text, click=AsyncMock())
-
-    async def lookup(xpath, timeout):
-        if "wrap" in xpath:
-            return [trigger] if option_text else []
-        if "recommend-job-btn" in xpath:
-            return [chip]
-        return [option] if option_text else []
-
-    monkeypatch.setattr(finding_jobs, "_xpath_safe", lookup)
-
-    asyncio.run(finding_jobs.select_dropdown_option(label))
-
-    assert trigger.click.await_count == int(option_text is not None)
-    assert chip.click.await_count == int(expected == "chip")
-    assert option.click.await_count == int(expected == "option")
+    state = _snapshot(
+        [option_text] if option_text else [], [chip_text], trigger="jobs" if option_text else None
+    )
+    clicks = _select_from_snapshots(monkeypatch, lambda: state, label)
+    wanted = ["open"] if option_text else []
+    if expected == "chip":
+        wanted.append(len(state["options"]))
+    elif expected == "option":
+        wanted.append(0)
+    assert clicks == wanted
     assert ("沿用当前推荐 feed" in caplog.text) == (expected is None)
+
+
+def test_exact_chip_skips_opening_dropdown(monkeypatch, dropdown_clock):
+    state = _snapshot(["后端开发（成都）"], ["前端开发", "后端开发"])
+    assert _select_from_snapshots(monkeypatch, lambda: state) == [2]
 
 
 def test_blank_job_label_skips_both_controls(monkeypatch):
     lookup = AsyncMock()
-    monkeypatch.setattr(finding_jobs, "_xpath_safe", lookup)
+    monkeypatch.setattr(finding_jobs, "_job_label_dom", lookup)
     asyncio.run(finding_jobs.select_dropdown_option("  "))
     lookup.assert_not_awaited()
 
 
 def test_dropdown_waits_for_exact_label_after_placeholder(monkeypatch, dropdown_clock):
-    trigger = SimpleNamespace(click=AsyncMock())
-    loading = SimpleNamespace(text_all="加载中", click=AsyncMock())
-    target = SimpleNamespace(text_all="后端开发（上海）", click=AsyncMock())
-    lookup = AsyncMock(side_effect=[[], [trigger], [loading], [target]])
-    monkeypatch.setattr(finding_jobs, "_xpath_safe", lookup)
-
-    asyncio.run(finding_jobs.select_dropdown_option("后端开发（上海）"))
-
-    trigger.click.assert_awaited_once()
-    loading.click.assert_not_awaited()
-    target.click.assert_awaited_once()
+    states = iter([_snapshot(), _snapshot(["加载中"]), _snapshot(["后端开发（上海）"])])
+    assert _select_from_snapshots(monkeypatch, states.__next__, "后端开发（上海）") == ["open", 0]
 
 
 def test_dropdown_late_city_makes_chip_short_name_ambiguous(monkeypatch, dropdown_clock, caplog):
-    chip = SimpleNamespace(text_all="后端开发（成都）", click=AsyncMock())
-    trigger = SimpleNamespace(click=AsyncMock())
-    first = SimpleNamespace(text_all="前端开发（成都）", click=AsyncMock())
-    late = SimpleNamespace(text_all="后端开发（上海）", click=AsyncMock())
-    snapshots = iter([[first]])
+    def snapshot():
+        options = ["前端开发（成都）"]
+        if dropdown_clock.time() >= 2:
+            options.append("后端开发（上海）")
+        return _snapshot(options, ["后端开发（成都）"])
 
-    async def lookup(xpath, timeout):
-        if "wrap" in xpath:
-            return [trigger]
-        if "recommend-job-btn" in xpath:
-            return [chip]
-        return next(snapshots, [first, late])
-
-    monkeypatch.setattr(finding_jobs, "_xpath_safe", lookup)
-    asyncio.run(finding_jobs.select_dropdown_option("后端开发"))
-
-    trigger.click.assert_awaited_once()
-    chip.click.assert_not_awaited()
-    first.click.assert_not_awaited()
-    late.click.assert_not_awaited()
+    assert _select_from_snapshots(monkeypatch, snapshot) == ["open"]
     assert "沿用当前推荐 feed" in caplog.text
 
 
 def test_dropdown_unstable_options_cannot_confirm_short_name(monkeypatch, dropdown_clock):
-    chip = SimpleNamespace(text_all="后端开发（成都）")
-    snapshots = iter([[SimpleNamespace(text_all="前端开发")]] * 3)
     calls = 0
 
-    async def lookup(xpath, timeout):
+    def snapshot():
         nonlocal calls
-        if "recommend-job-btn" in xpath:
-            return [chip]
         calls += 1
-        return next(snapshots, [SimpleNamespace(text_all=f"其他岗位{calls}")])
+        option = "前端开发" if calls <= 4 else f"其他岗位{calls}"
+        return _snapshot([option], ["后端开发（成都）"])
 
-    monkeypatch.setattr(finding_jobs, "_xpath_safe", lookup)
-    assert asyncio.run(finding_jobs._wait_for_dropdown_match("后端开发", opened=True)) is None
-    assert calls > 3
+    assert _select_from_snapshots(monkeypatch, snapshot) == ["open"]
+    assert calls > 4
+
+
+@pytest.mark.parametrize("with_dropdown", [True, False])
+def test_short_label_rechecks_chips_for_late_city(monkeypatch, dropdown_clock, with_dropdown):
+    def snapshot():
+        chips = ["后端开发（成都）"]
+        if dropdown_clock.time() > 0:
+            chips.append("后端开发（上海）")
+        return _snapshot(["前端开发"], chips) if with_dropdown else _snapshot([], chips, None)
+
+    assert _select_from_snapshots(monkeypatch, snapshot) == (["open"] if with_dropdown else [])
+
+
+def test_short_label_rejects_stable_rows_when_next_lookup_times_out(monkeypatch, dropdown_clock):
+    state = _snapshot(["前端开发"], ["后端开发（成都）"])
+    state["expanded"] = True
+    evaluate = AsyncMock(side_effect=[json.dumps(state)] * 3 + [TimeoutError()])
+    monkeypatch.setattr(finding_jobs, "_tab", SimpleNamespace(evaluate=evaluate))
+    assert not asyncio.run(finding_jobs._select_job_label("后端开发"))
+    assert evaluate.await_count == 4
+
+
+@pytest.mark.parametrize("failure", ["query", "disappeared", "changed_trigger", "late_city"])
+def test_short_label_requires_complete_final_lookup(monkeypatch, dropdown_clock, failure):
+    def snapshot():
+        state = _snapshot(["后端开发（成都）"], ["后端开发（成都）"])
+        if dropdown_clock.time() >= 3:
+            if failure == "query":
+                return {}
+            if failure == "disappeared":
+                state["options"] = []
+            if failure == "changed_trigger":
+                state["trigger"] = "other"
+            if failure == "late_city":
+                state["options"].append("后端开发（上海）")
+        return state
+
+    assert _select_from_snapshots(monkeypatch, snapshot) == ["open"]
+
+
+@pytest.mark.parametrize("delay", [0.067, 0.12])
+def test_short_label_query_crossing_poll_deadline(monkeypatch, dropdown_clock, delay):
+    queries = []
+    clicks = []
+
+    async def dom(expected=None, action=None):
+        if expected is not None:
+            clicks.append(action)
+            return {"clicked": True}
+        queries.append(dropdown_clock.time())
+        await finding_jobs.asyncio.sleep(delay)
+        return _snapshot(["后端开发（成都）"])
+
+    monkeypatch.setattr(finding_jobs, "_job_label_dom", dom)
+    asyncio.run(finding_jobs.select_dropdown_option("后端开发"))
+    deadline = queries[1] + 3
+    assert queries[-2] < deadline < queries[-2] + delay
+    assert queries[-1] >= deadline
+    assert clicks == ["open", 0]
+
+
+@pytest.fixture(scope="module")
+def offline_page():
+    """只在有本地 Playwright 的环境执行 DOM 测试，复用一个断网的空白页。"""
+    playwright = pytest.importorskip("playwright.async_api")
+    with asyncio.Runner() as runner:
+        api = runner.run(playwright.async_playwright().start())
+        try:
+            browser = runner.run(api.chromium.launch())
+            page = runner.run(browser.new_page(offline=True))
+            yield runner.run, page
+            runner.run(browser.close())
+        finally:
+            runner.run(api.stop())
+
+
+def _label_html(controls, lists=""):
+    return f"""
+        <div id="wrap"><div></div><div><div><div><div>
+            {controls}
+        </div></div></div></div></div>
+        {lists}
+        <script>
+          window.clicks = [];
+          document.addEventListener('click', e => clicks.push(e.target.id));
+        </script>
+    """
 
 
 @pytest.mark.parametrize(
@@ -564,115 +624,88 @@ def test_dropdown_unstable_options_cannot_confirm_short_name(monkeypatch, dropdo
         ('<div id="trigger" aria-controls="jobs">求职期望</div>', ["trigger", "exact"]),
     ],
 )
-def test_job_label_trigger_xpath_distinguishes_chips_and_dropdown(
-    monkeypatch, dropdown_clock, extra, expected
+def test_job_label_trigger_distinguishes_chips_and_dropdown(
+    monkeypatch, dropdown_clock, offline_page, extra, expected
 ):
-    html = pytest.importorskip("lxml.html")
-    page = html.fromstring(f"""
-        <div id="wrap"><div></div><div><div><div><div>
-          {extra}
-          <div id="frontend" class="recommend-job-btn has-tooltip">前端开发（上海）</div>
-          <div id="backend" class="recommend-job-btn has-tooltip">后端开发（成都）</div>
-        </div></div></div></div></div>
-    """)
-    if "aria-controls" in extra:
-        page.append(html.fromstring("""
-            <ul id="jobs" class="dropdown-expect-list"><li id="exact">后端开发</li></ul>
-        """))
-    clicked = []
-
-    async def click(node):
-        clicked.append(node.get("id"))
-
-    async def lookup(xpath, timeout):
-        return [
-            SimpleNamespace(text_all=node.text_content(), click=lambda n=node: click(n))
-            for node in page.xpath(xpath)
-        ]
-
-    monkeypatch.setattr(finding_jobs, "_xpath_safe", lookup)
-    asyncio.run(finding_jobs.select_dropdown_option("后端开发"))
-    assert clicked == expected
+    run, page = offline_page
+    controls = extra + """
+        <div id="frontend" class="recommend-job-btn has-tooltip">前端开发（上海）</div>
+        <div id="backend" class="recommend-job-btn has-tooltip">后端开发（成都）</div>
+    """
+    lists = '<ul id="jobs" class="dropdown-expect-list"><li id="exact">后端开发</li></ul>'
+    run(page.set_content(_label_html(controls, lists if "aria-controls" in extra else "")))
+    monkeypatch.setattr(finding_jobs, "_tab", page)
+    run(finding_jobs.select_dropdown_option("后端开发"))
+    assert run(page.evaluate("clicks")) == expected
 
 
-@pytest.mark.parametrize("with_dropdown", [True, False])
-def test_short_label_rechecks_chips_for_late_city(monkeypatch, dropdown_clock, with_dropdown):
-    first = SimpleNamespace(text_all="后端开发（成都）", click=AsyncMock())
-    late = SimpleNamespace(text_all="后端开发（上海）", click=AsyncMock())
-    trigger = SimpleNamespace(click=AsyncMock())
-    other = SimpleNamespace(text_all="前端开发", click=AsyncMock())
-    chips = [first]
-    polls = 0
-
-    async def lookup(xpath, timeout):
-        nonlocal polls
-        if "wrap" in xpath:
-            if not with_dropdown:
-                chips.append(late)
-                return []
-            return [trigger]
-        if "dropdown-expect-list" in xpath:
-            polls += 1
-            if polls == 2:
-                chips.append(late)
-            return [other]
-        return chips.copy()
-
-    monkeypatch.setattr(finding_jobs, "_xpath_safe", lookup)
-    asyncio.run(finding_jobs.select_dropdown_option("后端开发"))
-    first.click.assert_not_awaited()
-    late.click.assert_not_awaited()
+def test_dropdown_uses_only_expectation_entries_and_keeps_label_out_of_selectors(
+    monkeypatch, dropdown_clock, offline_page
+):
+    run, page = offline_page
+    run(page.set_content(_label_html(
+        '<div id="trigger" class="dropdown-expect-trigger">求职期望</div>',
+        """<ul><li id="other">Dev's Team</li></ul>
+           <ul class="dropdown-expect-list"><li id="target">Dev's Team</li></ul>""",
+    )))
+    monkeypatch.setattr(finding_jobs, "_tab", page)
+    run(finding_jobs.select_dropdown_option("Dev's Team"))
+    assert run(page.evaluate("clicks")) == ["trigger", "target"]
 
 
-def test_short_label_rejects_stable_rows_when_next_lookup_times_out(monkeypatch, dropdown_clock):
-    chip = SimpleNamespace(text_all="后端开发（成都）", click=AsyncMock())
-    trigger = SimpleNamespace(click=AsyncMock())
-    other = SimpleNamespace(text_all="前端开发", click=AsyncMock())
-    polls = 0
+@pytest.mark.parametrize(
+    "binding, other, expected",
+    [
+        ('aria-controls="jobs"', "hidden", ["trigger", "cd"]),
+        ('aria-controls="jobs"', "", ["trigger", "cd"]),
+        ('class="dropdown-expect-trigger"', "", []),
+        ('class="dropdown-expect-trigger"', "hidden", []),
+        ('aria-controls="jobs"', 'id="jobs"', []),
+    ],
+)
+def test_dropdown_scopes_visible_options_to_trigger(
+    monkeypatch, dropdown_clock, offline_page, binding, other, expected
+):
+    run, page = offline_page
+    run(page.set_content(_label_html(
+        f'<div id="trigger" {binding}>求职期望</div>',
+        f"""<ul class="dropdown-expect-list" {other}><li id="wrong">后端开发</li></ul>
+            <ul id="jobs" class="dropdown-expect-list">
+              <li style="display:none">后端开发</li>
+              <li id="cd"><span>后端开发</span><span>（成都）</span></li>
+            </ul>""",
+    )))
+    monkeypatch.setattr(finding_jobs, "_tab", page)
+    run(finding_jobs.select_dropdown_option("后端开发"))
+    assert run(page.evaluate("clicks")) == expected
 
-    async def lookup(xpath, timeout):
-        nonlocal polls
-        if "wrap" in xpath:
-            return [trigger]
-        if "dropdown-expect-list" in xpath:
-            polls += 1
-            if polls == 3:
-                await asyncio.sleep(4)
-                await asyncio.sleep(0)
-            return [other]
-        return [chip]
 
-    monkeypatch.setattr(finding_jobs, "_xpath_safe", lookup)
-    asyncio.run(finding_jobs.select_dropdown_option("后端开发"))
-    assert polls == 3
-    chip.click.assert_not_awaited()
+@pytest.mark.parametrize("change", [
+    "jobs.insertAdjacentHTML('beforeend', '<li>后端开发（上海）</li>')",
+    "jobs.replaceChildren()",
+    "jobs.hidden = true",
+    "document.querySelector('.recommend-job-btn').innerText = '后端开发（上海）'",
+])
+def test_dropdown_revalidates_both_controls_at_click(
+    monkeypatch, dropdown_clock, offline_page, change
+):
+    run, page = offline_page
+    run(page.set_content(_label_html(
+        '<div id="trigger" aria-controls="jobs">求职期望</div>'
+        '<div class="recommend-job-btn">前端开发</div>',
+        '<ul id="jobs" class="dropdown-expect-list"><li id="cd">后端开发（成都）</li></ul>',
+    )))
+    monkeypatch.setattr(finding_jobs, "_tab", page)
+    dom = finding_jobs._job_label_dom
+    attempts = []
 
+    async def mutate_before_click(expected=None, action=None):
+        if isinstance(action, int):
+            attempts.append(action)
+            await page.evaluate(change)
+        return await dom(expected, action)
 
-@pytest.mark.parametrize("failure", ["chips", "options", "disappeared"])
-def test_short_label_requires_complete_final_lookup(monkeypatch, dropdown_clock, failure):
-    chip = SimpleNamespace(text_all="后端开发（成都）", click=AsyncMock())
-    option = SimpleNamespace(text_all="后端开发（成都）", click=AsyncMock())
-    trigger = SimpleNamespace(click=AsyncMock())
-
-    async def scenario():
-        loop = asyncio.get_running_loop()
-        start = loop.time()
-
-        async def lookup(xpath, timeout):
-            final = loop.time() - start >= 3
-            if "wrap" in xpath:
-                return [trigger]
-            if "recommend-job-btn" in xpath:
-                return None if final and failure == "chips" else [chip]
-            if final and failure == "options":
-                return None
-            if final and failure == "disappeared":
-                return []
-            return [option]
-
-        monkeypatch.setattr(finding_jobs, "_xpath_safe", lookup)
-        await finding_jobs.select_dropdown_option("后端开发")
-
-    asyncio.run(scenario())
-    chip.click.assert_not_awaited()
-    option.click.assert_not_awaited()
+    monkeypatch.setattr(finding_jobs, "_job_label_dom", mutate_before_click)
+    run(finding_jobs.select_dropdown_option("后端开发"))
+    assert attempts == [0]
+    assert run(page.evaluate("clicks")) == ["trigger"]
