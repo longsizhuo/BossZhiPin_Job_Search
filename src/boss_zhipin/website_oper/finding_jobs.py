@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 
@@ -460,8 +461,8 @@ async def _js_wait_text(
     return None
 
 
-async def _xpath_safe(xp: str, timeout: float = 3.0) -> list:
-    """``tab.xpath`` 的兜底封装（保留给 ``select_dropdown_option`` 用，主路径已不依赖它）。"""
+async def _xpath_safe(xp: str, timeout: float = 3.0) -> list | None:
+    """查询失败返回 None，区别于成功查询但没有匹配元素的空列表。"""
     try:
         result = await asyncio.wait_for(
             _tab.xpath(xp, timeout=timeout),
@@ -470,53 +471,140 @@ async def _xpath_safe(xp: str, timeout: float = 3.0) -> list:
         return result or []
     except asyncio.TimeoutError:
         log.warning("xpath 超时: %s", xp[:80])
-        return []
+        return None
     except Exception as e:
         log.warning("xpath 出错: %s: %s", type(e).__name__, e)
-        return []
+        return None
 
 
 # ---------- 业务 helper ----------
 
 
+_CITY_SUFFIX = re.compile(r"(?:（[^（）()]+）|\([^（）()]+\))$")
+
+
+def _match_job_label(
+    options: list[str], label: str, *, allow_short: bool = True
+) -> int | None:
+    """返回当前快照内的下标。完整匹配优先，简称必须唯一。"""
+    target = "".join(label.split())
+    if not target:
+        return None
+    short_matches = {}
+    for index, option in enumerate(options):
+        text = "".join(option.split())
+        if text == target:
+            return index
+        if allow_short and _CITY_SUFFIX.sub("", text) == target:
+            # 同一完整标签可能同时出现在推荐区和下拉菜单。
+            short_matches.setdefault(text, index)
+    return next(iter(short_matches.values())) if len(short_matches) == 1 else None
+
+
+# 不跨 await 保存 Element。读取和点击都用相同的筛选逻辑，点击前在同一个
+# JS 调用内复核两组候选和列表归属，避免点击已移除或已产生歧义的选项。
+_JOB_LABEL_DOM = r"""
+(expected, action) => {
+  const usable = el => el.isConnected &&
+    !el.closest('[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"], [disabled]') &&
+    el.checkVisibility({checkOpacity: true, checkVisibilityCSS: true}) &&
+    getComputedStyle(el).pointerEvents !== 'none';
+  const listSelector = 'ul.dropdown-expect-list';
+  const lists = [...document.querySelectorAll(listSelector)];
+  const chips = [...document.querySelectorAll('.recommend-job-btn')]
+    .filter(el => !el.closest(listSelector) && usable(el));
+
+  // 旧布局的同一位置也可能是一排岗位标签，不能当作下拉触发器。
+  const triggers = [...document.querySelectorAll(
+    '#wrap > div:nth-of-type(2) > div:first-of-type > div > div:first-of-type > div'
+  )].filter(el => usable(el) && !el.matches('.recommend-job-btn') &&
+    (el.matches('.dropdown-expect, .dropdown-expect-trigger') ||
+     lists.some(list => list.id && list.id === el.getAttribute('aria-controls'))));
+  if (triggers.length > 1) return {};
+  const trigger = triggers[0];
+  const controls = trigger?.getAttribute('aria-controls');
+  // 有明确关联时只认对应 ID。旧版无关联属性时，不能在多个列表中猜哪一个属于它。
+  if (controls != null && !controls.trim()) return {};
+  const menus = controls == null ? lists : lists.filter(el => el.id === controls);
+  if (trigger ? menus.length > 1 : menus.some(usable)) return {};
+  const menu = trigger && menus[0];
+  const options = menu && usable(menu)
+    ? [...menu.querySelectorAll('li')].filter(el => el.closest('ul') === menu && usable(el))
+    : [];
+  const state = {
+    trigger: trigger ? (controls ?? '') : null,
+    expanded: trigger?.getAttribute('aria-expanded') === 'true',
+    listId: menu?.id ?? null,
+    options: options.map(el => el.innerText),
+    chips: chips.map(el => el.innerText)
+  };
+  if (!expected) return state;
+  if (JSON.stringify(state) !== JSON.stringify(expected)) return {};
+  const target = action === 'open' ? trigger : [...options, ...chips][action];
+  if (!target || !usable(target)) return {};
+  target.click();
+  return {clicked: true};
+}
+"""
+
+
+async def _job_label_dom(expected: dict | None = None, action: str | int | None = None) -> dict:
+    args = f"{json.dumps(expected)}, {json.dumps(action)}"
+    return await _safe_evaluate(f"JSON.stringify(({_JOB_LABEL_DOM})({args}))", timeout=3)
+
+
+async def _select_job_label(label: str) -> bool:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 3
+    previous = None
+    opened = None
+    while True:
+        # 轮询预算只决定何时做最后一次复核。每次读取有独立超时，失败不能用旧数据。
+        final = loop.time() >= deadline
+        state = await _job_label_dom()
+        if not state or (opened is not None and state["trigger"] != opened):
+            return False
+        options, chips = state["options"], state["chips"]
+        if opened is None and state["trigger"] is not None:
+            # 未展开时推荐区完整匹配优先，避免无谓地切换菜单。
+            index = _match_job_label(chips, label, allow_short=False)
+            if index is not None:
+                result = await _job_label_dom(state, len(options) + index)
+                return bool(result.get("clicked"))
+            if not state["expanded"]:
+                result = await _job_label_dom(state, "open")
+                if not result.get("clicked"):
+                    return False
+            opened = state["trigger"]
+            deadline = loop.time() + 3
+            previous = None
+            continue
+
+        texts = options + chips
+        stable = (
+            final and state == previous
+            and (opened is None or bool(options))
+            and all(text.strip() and not text.strip().startswith("加载中") for text in texts)
+        )
+        index = _match_job_label(texts, label, allow_short=stable)
+        if index is not None:
+            result = await _job_label_dom(state, index)
+            return bool(result.get("clicked"))
+        if final:
+            return False
+        previous = state
+        await asyncio.sleep(max(0, min(0.3, deadline - loop.time())))
+
+
 async def select_dropdown_option(label: str) -> None:
     """空 label 表示用 BOSS 默认推荐 feed，不主动选 tag。"""
-    if not label:
+    if not label or not label.strip():
         log.info("[select_dropdown_option] label 为空，沿用当前推荐 feed")
         return
-    log.info("[select_dropdown_option] label=%r", label)
-
-    log.info("  路径 1: 找推荐 tag chip ...")
-    chip_xp = (
-        "//*[contains(@class,'recommend-job-btn') and contains(@class,'has-tooltip')]"
-    )
-    chips = await _xpath_safe(chip_xp, timeout=3)
-    log.info("    找到 %d 个 tag chip", len(chips))
-    for el in chips:
-        text = (el.text or "").strip()
-        if label in text:
-            log.info("    → 命中 %r，点击", text)
-            await el.click()
-            return
-
-    log.info("  路径 2: 找下拉菜单触发器 ...")
-    trigger = await _xpath_safe(
-        "//*[@id='wrap']/div[2]/div[1]/div/div[1]/div", timeout=3
-    )
-    if trigger:
-        log.info("    → 点开下拉")
-        await trigger[0].click()
-        await _xpath_safe("//ul[contains(@class,'dropdown-expect-list')]", timeout=3)
-        options = await _xpath_safe(f"//li[contains(text(), '{label}')]", timeout=3)
-        if options:
-            log.info("    → 命中下拉 option %r，点击", label)
-            await options[0].click()
-            return
-        log.info("    下拉里没有 %r", label)
+    if await _select_job_label(label):
+        log.info("已点击求职标签 %r", label)
     else:
-        log.info("    没找到下拉触发器")
-
-    log.info("  路径 3: fallback —— 用 BOSS 默认的推荐 feed 继续（不主动选 tag）")
+        log.warning("未能选择求职标签 %r，沿用当前推荐 feed", label)
 
 
 # BOSS 详情面板顶部的 UI 文字（按钮 / 区块标题），不是 JD 正文。innerText 会把它们
