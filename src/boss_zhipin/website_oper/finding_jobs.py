@@ -461,8 +461,8 @@ async def _js_wait_text(
     return None
 
 
-async def _xpath_safe(xp: str, timeout: float = 3.0) -> list:
-    """``tab.xpath`` 的兜底封装（保留给 ``select_dropdown_option`` 用，主路径已不依赖它）。"""
+async def _xpath_safe(xp: str, timeout: float = 3.0) -> list | None:
+    """查询失败返回 None，区别于成功查询但没有匹配元素的空列表。"""
     try:
         result = await asyncio.wait_for(
             _tab.xpath(xp, timeout=timeout),
@@ -471,10 +471,10 @@ async def _xpath_safe(xp: str, timeout: float = 3.0) -> list:
         return result or []
     except asyncio.TimeoutError:
         log.warning("xpath 超时: %s", xp[:80])
-        return []
+        return None
     except Exception as e:
         log.warning("xpath 出错: %s: %s", type(e).__name__, e)
-        return []
+        return None
 
 
 # ---------- 业务 helper ----------
@@ -504,36 +504,64 @@ def _match_job_label(
     return next(iter(short_matches.values())) if len(short_matches) == 1 else None
 
 
-async def _wait_for_dropdown_match(
-    chips: list[uc.Element], label: str
-) -> uc.Element | None:
-    """下拉项可能分批出现。完整匹配立即返回，简称等到窗口结束再判断。"""
-    xpath = (
-        "//ul[contains(concat(' ', normalize-space(@class), ' '), ' dropdown-expect-list ')]//li"
-    )
-    previous: tuple[str, ...] = ()
-    stable_options = []
+_CHIP_CLASS = "contains(concat(' ', normalize-space(@class), ' '), ' recommend-job-btn ')"
+_CHIP_XPATH = f"//*[{_CHIP_CLASS}]"
+_EXPECT_LIST_XPATH = (
+    "//ul[contains(concat(' ', normalize-space(@class), ' '), ' dropdown-expect-list ')]"
+)
+# 旧布局的相同位置也可能是一排岗位标签。只允许有求职期望标识或明确关联列表的控件。
+_TRIGGER_XPATH = (
+    "//*[@id='wrap']/div[2]/div[1]/div/div[1]/div"
+    f"[not({_CHIP_CLASS}) and ("
+    "contains(concat(' ', normalize-space(@class), ' '), ' dropdown-expect ') or "
+    "contains(concat(' ', normalize-space(@class), ' '), ' dropdown-expect-trigger ') or "
+    f"@aria-controls={_EXPECT_LIST_XPATH}/@id)]"
+)
+
+
+def _ready_label_texts(items: list[uc.Element]) -> tuple[str, ...] | None:
+    texts = tuple("".join(item.text_all.split()) if item is not None else "" for item in items)
+    if any(not text or text.startswith("加载中") for text in texts):
+        return None
+    return texts
+
+
+async def _wait_for_dropdown_match(label: str, *, opened: bool) -> uc.Element | None:
+    """完整匹配可提前返回。简称只用等待结束后重新查询的控件，查询中断则放弃。"""
+    xpath = _EXPECT_LIST_XPATH + "//li"
+    previous = None
     try:
         async with asyncio.timeout(3):
             while True:
+                # 查询进行中不能用上一轮的结果，只有在 sleep 期间超时才能进入复核。
+                previous = None
                 options = await _xpath_safe(xpath, timeout=0)
+                if options is None:
+                    return None
+                if not opened and not options:
+                    stable = True  # 仅有推荐标签，无需等待下拉菜单。
+                    break
+                opened = True  # 已观察到列表，之后消失也不能退回仅凭推荐标签匹配。
                 exact = _match_job_label(options, label, allow_short=False)
                 if exact is not None:
                     return exact
-
-                # 至少连续两次读到相同的非空列表，才用最新元素判断跨城市歧义。
-                texts = tuple(
-                    "".join(item.text_all.split()) if item is not None else ""
-                    for item in options
-                )
-                ready = all(text and not text.startswith("加载中") for text in texts)
-                stable_options = options if ready and texts == previous else []
-                previous = texts
+                previous = _ready_label_texts(options)
                 await asyncio.sleep(0.3)
     except TimeoutError:
-        if stable_options:
-            return _match_job_label(stable_options + chips, label)
+        if not previous:
+            return None
+        options = await _xpath_safe(xpath, timeout=0)
+        if options is None:
+            return None
+        stable = _ready_label_texts(options) == previous
+
+    # 等待触发器或下拉列表期间，推荐区也可能新增同名岗位或被重新渲染。
+    chips = await _xpath_safe(_CHIP_XPATH, timeout=0)
+    if chips is None:
         return None
+    return _match_job_label(
+        options + chips, label, allow_short=stable and _ready_label_texts(chips) is not None
+    )
 
 
 async def select_dropdown_option(label: str) -> None:
@@ -544,8 +572,7 @@ async def select_dropdown_option(label: str) -> None:
     log.info("[select_dropdown_option] label=%r", label)
 
     log.info("  路径 1: 找推荐 tag chip ...")
-    chip_xp = "//*[contains(concat(' ', normalize-space(@class), ' '), ' recommend-job-btn ')]"
-    chips = await _xpath_safe(chip_xp, timeout=3)
+    chips = await _xpath_safe(_CHIP_XPATH, timeout=3) or []
     log.info("    找到 %d 个 tag chip", len(chips))
     chip = _match_job_label(chips, label, allow_short=False)
     if chip is not None:
@@ -554,16 +581,16 @@ async def select_dropdown_option(label: str) -> None:
         return
 
     log.info("  路径 2: 找下拉菜单触发器 ...")
-    trigger = await _xpath_safe(
-        "//*[@id='wrap']/div[2]/div[1]/div/div[1]/div", timeout=3
-    )
-    if trigger:
+    triggers = await _xpath_safe(_TRIGGER_XPATH, timeout=3)
+    if triggers is None or len(triggers) > 1 or (triggers and triggers[0] is None):
+        log.warning("无法确认下拉触发器，未能选择求职标签 %r，沿用当前推荐 feed", label)
+        return
+    if triggers:
         log.info("    → 点开下拉")
-        await trigger[0].click()
-        option = await _wait_for_dropdown_match(chips, label)
+        await triggers[0].click()
     else:
         log.info("    没找到下拉触发器")
-        option = _match_job_label(chips, label)
+    option = await _wait_for_dropdown_match(label, opened=bool(triggers))
 
     if option is not None:
         log.info("    → 命中求职标签 %r，点击", option.text_all)
