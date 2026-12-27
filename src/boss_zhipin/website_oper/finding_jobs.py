@@ -479,25 +479,40 @@ async def _xpath_safe(xp: str, timeout: float = 3.0) -> list:
 # ---------- 业务 helper ----------
 
 
+def _match_job_label(options: list[uc.Element], label: str) -> uc.Element | None:
+    """优先完整匹配，仅在候选唯一时允许用不含城市的简称。"""
+    target = "".join(label.split())
+    if not target:
+        return None
+    partial = []
+    for option in options:
+        # nodriver 的 text 只有第一个文本节点，职位与城市可能分属不同 span。
+        if option is None:
+            continue
+        text = "".join(option.text_all.split())
+        if text == target:
+            return option
+        if target in text:
+            partial.append(option)
+    return partial[0] if len(partial) == 1 else None
+
+
 async def select_dropdown_option(label: str) -> None:
     """空 label 表示用 BOSS 默认推荐 feed，不主动选 tag。"""
-    if not label:
+    if not label or not label.strip():
         log.info("[select_dropdown_option] label 为空，沿用当前推荐 feed")
         return
     log.info("[select_dropdown_option] label=%r", label)
 
     log.info("  路径 1: 找推荐 tag chip ...")
-    chip_xp = (
-        "//*[contains(@class,'recommend-job-btn') and contains(@class,'has-tooltip')]"
-    )
+    chip_xp = "//*[contains(concat(' ', normalize-space(@class), ' '), ' recommend-job-btn ')]"
     chips = await _xpath_safe(chip_xp, timeout=3)
     log.info("    找到 %d 个 tag chip", len(chips))
-    for el in chips:
-        text = (el.text or "").strip()
-        if label in text:
-            log.info("    → 命中 %r，点击", text)
-            await el.click()
-            return
+    chip = _match_job_label(chips, label)
+    if chip is not None:
+        log.info("    → 命中 %r，点击", chip.text_all)
+        await chip.click()
+        return
 
     log.info("  路径 2: 找下拉菜单触发器 ...")
     trigger = await _xpath_safe(
@@ -506,17 +521,20 @@ async def select_dropdown_option(label: str) -> None:
     if trigger:
         log.info("    → 点开下拉")
         await trigger[0].click()
-        await _xpath_safe("//ul[contains(@class,'dropdown-expect-list')]", timeout=3)
-        options = await _xpath_safe(f"//li[contains(text(), '{label}')]", timeout=3)
-        if options:
-            log.info("    → 命中下拉 option %r，点击", label)
-            await options[0].click()
+        options = await _xpath_safe(
+            "//ul[contains(concat(' ', normalize-space(@class), ' '), ' dropdown-expect-list ')]//li",
+            timeout=3,
+        )
+        option = _match_job_label(options, label)
+        if option is not None:
+            log.info("    → 命中下拉 option %r，点击", option.text_all)
+            await option.click()
             return
-        log.info("    下拉里没有 %r", label)
+        log.info("    下拉里未找到唯一匹配项 %r", label)
     else:
         log.info("    没找到下拉触发器")
 
-    log.info("  路径 3: fallback —— 用 BOSS 默认的推荐 feed 继续（不主动选 tag）")
+    log.warning("未能选择求职标签 %r，沿用当前推荐 feed", label)
 
 
 # BOSS 详情面板顶部的 UI 文字（按钮 / 区块标题），不是 JD 正文。innerText 会把它们

@@ -6,6 +6,8 @@
 
 import asyncio
 import os
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from boss_zhipin.website_oper import finding_jobs
 from boss_zhipin.website_oper.finding_jobs import (
@@ -387,3 +389,41 @@ def test_return_to_job_list_retries_until_cards_are_visible(monkeypatch):
         assert len(back_calls) == 2
 
     asyncio.run(scenario())
+
+
+def test_job_label_prefers_exact_chip_over_earlier_substring():
+    broad = SimpleNamespace(text_all="算法岗（广州）")
+    exact = SimpleNamespace(text_all="算法岗")
+    assert finding_jobs._match_job_label([broad, exact], "算法岗") is exact
+
+
+def test_job_label_matches_split_text_and_only_unambiguous_short_names():
+    first = SimpleNamespace(text_all="后端 开发 （成都）")
+    second = SimpleNamespace(text_all="后端开发（上海）")
+    match = finding_jobs._match_job_label
+    assert match([first, second], "后端开发（成都）") is first
+    assert match([first], "后端开发") is first
+    assert match([first, second], "后端开发") is None
+    assert match([first], "   ") is None
+
+
+def test_dropdown_uses_only_expectation_entries_and_keeps_label_out_of_xpath(monkeypatch):
+    trigger = SimpleNamespace(click=AsyncMock())
+    target = SimpleNamespace(text_all="Dev's Team", click=AsyncMock())
+    other = SimpleNamespace(text_all="Dev's Team", click=AsyncMock())
+
+    async def lookup(xpath, timeout):
+        assert "Dev's Team" not in xpath
+        if "recommend-job-btn" in xpath:
+            return []
+        if "wrap" in xpath:
+            return [trigger]
+        if "dropdown-expect-list" in xpath and "//li" in xpath:
+            return [target]
+        return [other]
+
+    monkeypatch.setattr(finding_jobs, "_xpath_safe", lookup)
+    asyncio.run(finding_jobs.select_dropdown_option("Dev's Team"))
+    trigger.click.assert_awaited_once()
+    target.click.assert_awaited_once()
+    other.click.assert_not_awaited()
