@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 
@@ -479,12 +480,17 @@ async def _xpath_safe(xp: str, timeout: float = 3.0) -> list:
 # ---------- 业务 helper ----------
 
 
-def _match_job_label(options: list[uc.Element], label: str) -> uc.Element | None:
+_CITY_SUFFIX = re.compile(r"(?:（[^（）()]+）|\([^（）()]+\))$")
+
+
+def _match_job_label(
+    options: list[uc.Element], label: str, *, allow_short: bool = True
+) -> uc.Element | None:
     """优先完整匹配，仅在候选唯一时允许用不含城市的简称。"""
     target = "".join(label.split())
     if not target:
         return None
-    partial = []
+    short_matches = {}
     for option in options:
         # nodriver 的 text 只有第一个文本节点，职位与城市可能分属不同 span。
         if option is None:
@@ -492,9 +498,10 @@ def _match_job_label(options: list[uc.Element], label: str) -> uc.Element | None
         text = "".join(option.text_all.split())
         if text == target:
             return option
-        if target in text:
-            partial.append(option)
-    return partial[0] if len(partial) == 1 else None
+        if allow_short and _CITY_SUFFIX.sub("", text) == target:
+            # 同一完整标签可能同时出现在推荐区和下拉菜单。
+            short_matches.setdefault(text, option)
+    return next(iter(short_matches.values())) if len(short_matches) == 1 else None
 
 
 async def select_dropdown_option(label: str) -> None:
@@ -508,7 +515,7 @@ async def select_dropdown_option(label: str) -> None:
     chip_xp = "//*[contains(concat(' ', normalize-space(@class), ' '), ' recommend-job-btn ')]"
     chips = await _xpath_safe(chip_xp, timeout=3)
     log.info("    找到 %d 个 tag chip", len(chips))
-    chip = _match_job_label(chips, label)
+    chip = _match_job_label(chips, label, allow_short=False)
     if chip is not None:
         log.info("    → 命中 %r，点击", chip.text_all)
         await chip.click()
@@ -518,6 +525,7 @@ async def select_dropdown_option(label: str) -> None:
     trigger = await _xpath_safe(
         "//*[@id='wrap']/div[2]/div[1]/div/div[1]/div", timeout=3
     )
+    options = []
     if trigger:
         log.info("    → 点开下拉")
         await trigger[0].click()
@@ -525,14 +533,15 @@ async def select_dropdown_option(label: str) -> None:
             "//ul[contains(concat(' ', normalize-space(@class), ' '), ' dropdown-expect-list ')]//li",
             timeout=3,
         )
-        option = _match_job_label(options, label)
-        if option is not None:
-            log.info("    → 命中下拉 option %r，点击", option.text_all)
-            await option.click()
-            return
-        log.info("    下拉里未找到唯一匹配项 %r", label)
     else:
         log.info("    没找到下拉触发器")
+
+    # 下拉完整匹配优先于推荐区简称。两处合起来也只能有一个对应城市。
+    option = _match_job_label(options + chips, label)
+    if option is not None:
+        log.info("    → 命中求职标签 %r，点击", option.text_all)
+        await option.click()
+        return
 
     log.warning("未能选择求职标签 %r，沿用当前推荐 feed", label)
 

@@ -9,6 +9,8 @@ import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 from boss_zhipin.website_oper import finding_jobs
 from boss_zhipin.website_oper.finding_jobs import (
     _apply_sandbox_setting,
@@ -427,3 +429,49 @@ def test_dropdown_uses_only_expectation_entries_and_keeps_label_out_of_xpath(mon
     trigger.click.assert_awaited_once()
     target.click.assert_awaited_once()
     other.click.assert_not_awaited()
+
+
+@pytest.mark.parametrize("text", ["JavaScript（成都）", "高级Java（成都）", "Java开发", "Java（）"])
+def test_job_label_rejects_substrings_and_empty_city(text):
+    assert finding_jobs._match_job_label([SimpleNamespace(text_all=text)], "Java") is None
+
+
+def test_job_label_accepts_ascii_city_suffix():
+    option = SimpleNamespace(text_all="Backend Engineer (Shanghai)")
+    assert finding_jobs._match_job_label([option], "Backend Engineer") is option
+
+
+@pytest.mark.parametrize(
+    "label, chip_text, option_text, expected",
+    [
+        ("Java", "JavaScript（成都）", "Java", "option"),
+        ("后端开发", "后端开发（成都）", "后端开发", "option"),
+        ("后端开发", "后端开发（成都）", "后端开发（上海）", None),
+        ("后端开发", "后端开发（成都）", "后端 开发（成都）", "option"),
+        ("后端开发", "后端开发（成都）", "前端开发", "chip"),
+        ("后端开发", "后端开发（成都）", None, "chip"),
+        ("Java", "JavaScript（成都）", "Java开发", None),
+    ],
+)
+def test_job_label_checks_both_controls_before_using_short_name(
+    monkeypatch, caplog, label, chip_text, option_text, expected
+):
+    chip = SimpleNamespace(text_all=chip_text, click=AsyncMock())
+    trigger = SimpleNamespace(click=AsyncMock())
+    option = SimpleNamespace(text_all=option_text, click=AsyncMock())
+    results = [[chip], [trigger], [option]] if option_text else [[chip], []]
+    monkeypatch.setattr(finding_jobs, "_xpath_safe", AsyncMock(side_effect=results))
+
+    asyncio.run(finding_jobs.select_dropdown_option(label))
+
+    assert trigger.click.await_count == int(option_text is not None)
+    assert chip.click.await_count == int(expected == "chip")
+    assert option.click.await_count == int(expected == "option")
+    assert ("沿用当前推荐 feed" in caplog.text) == (expected is None)
+
+
+def test_blank_job_label_skips_both_controls(monkeypatch):
+    lookup = AsyncMock()
+    monkeypatch.setattr(finding_jobs, "_xpath_safe", lookup)
+    asyncio.run(finding_jobs.select_dropdown_option("  "))
+    lookup.assert_not_awaited()
