@@ -29,6 +29,14 @@ def test_read_empty(in_tmp_cwd):
     assert {"deepseek", "openai", "claude", "qwen", "glm", "doubao"} <= names
 
 
+def test_aiapi_network_preset(in_tmp_cwd):
+    preset = next(
+        p for p in lc.read_llm_config()["presets"] if p["name"] == "aiapi-network"
+    )
+    assert preset["baseUrl"] == "https://api.aiapi.network/v1"
+    assert preset["model"] == "gpt-6.1-terra"
+
+
 def test_write_then_read_roundtrip(in_tmp_cwd):
     lc.write_llm_config("https://api.deepseek.com", "deepseek-chat", "sk-xxx")
 

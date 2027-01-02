@@ -80,6 +80,12 @@ LLM_PRESETS: dict[str, dict[str, str]] = {
         "model": "deepseek-ai/DeepSeek-V3",
         "signup_url": "https://cloud.siliconflow.cn/account/ak",
     },
+    "aiapi-network": {
+        "label": "AI API (aiapi.network)",
+        "base_url": "https://api.aiapi.network/v1",
+        "model": "gpt-6.1-terra",
+        "signup_url": "https://aiapi.network/keys",
+    },
     "ollama": {
         "label": "本地 Ollama",
         "base_url": "http://localhost:11434/v1",
